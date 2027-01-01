@@ -13,6 +13,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Toast
 import java.io.File
 import java.util.Locale
 
@@ -26,7 +27,6 @@ class InterpreterAccessibilityService : AccessibilityService(), TextToSpeech.OnI
     private var pendingText = ""
     private var isTtsReady = false
 
-    // 텍스트 갱신이 멈춘 뒤 0.45초 후 즉시 출력 (딜레이 최소화 + 말 겹침 방지)
     private val speakRunnable = Runnable {
         if (pendingText.isNotBlank() && pendingText != lastSpokenText) {
             lastSpokenText = pendingText
@@ -38,6 +38,7 @@ class InterpreterAccessibilityService : AccessibilityService(), TextToSpeech.OnI
         super.onServiceConnected()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         tts = TextToSpeech(this, this)
+        Toast.makeText(this, "통역 분리기 감시 시작됨", Toast.LENGTH_SHORT).show()
     }
 
     override fun onInit(status: Int) {
@@ -45,12 +46,18 @@ class InterpreterAccessibilityService : AccessibilityService(), TextToSpeech.OnI
             isTtsReady = true
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
-                override fun onError(utteranceId: String?) {}
+                override fun onError(utteranceId: String?) {
+                    // 파일 합성 실패 시 기본 TTS로 즉시 대체 출력
+                    if (lastSpokenText.isNotBlank()) {
+                        handler.post { tts.speak(lastSpokenText, TextToSpeech.QUEUE_FLUSH, null, "FALLBACK") }
+                    }
+                }
                 override fun onDone(utteranceId: String?) {
                     utteranceId?.let { id ->
+                        if (id == "FALLBACK") return
                         val isKorean = id.startsWith("KO_")
                         val file = File(cacheDir, "$id.wav")
-                        if (file.exists()) {
+                        if (file.exists() && file.length() > 0) {
                             playOnTargetDevice(file, isKorean)
                         }
                     }
@@ -63,24 +70,26 @@ class InterpreterAccessibilityService : AccessibilityService(), TextToSpeech.OnI
         if (event == null || !isTtsReady) return
         val pkg = event.packageName?.toString() ?: return
 
-        // 갤럭시 통역 앱이 실행 중일 때만 자동 동작 (다른 앱일 땐 대기 상태)
-        val isInterpreterApp = pkg.contains("interpreter", ignoreCase = true) ||
-                               pkg.contains("samsung.android.app.interpreter", ignoreCase = true) ||
-                               pkg.contains("samsung.android.bixby", ignoreCase = true)
+        // 삼성 통역 관련 모든 패키지 허용 (설정, 시스템 UI, 런처 제외)
+        val isIgnored = pkg.contains("systemui") || pkg.contains("launcher") || pkg.contains("settings")
+        val isInterpreter = pkg.contains("interpreter", ignoreCase = true) ||
+                            pkg.contains("samsung.android", ignoreCase = true) ||
+                            pkg.contains("translate", ignoreCase = true) ||
+                            pkg.contains("bixby", ignoreCase = true) ||
+                            pkg.contains("call", ignoreCase = true)
 
-        if (!isInterpreterApp) return
+        if (isIgnored || !isInterpreter) return
 
         val rootNode = rootInActiveWindow ?: return
         val extracted = extractLongestText(rootNode).trim()
 
-        if (extracted.length >= 2 && extracted != pendingText) {
+        if (extracted.length >= 2 && extracted != pendingText && !isUiLabel(extracted)) {
             pendingText = extracted
             handler.removeCallbacks(speakRunnable)
-            handler.postDelayed(speakRunnable, 450L)
+            handler.postDelayed(speakRunnable, 400L)
         }
     }
 
-    // 버튼 이름 등 짧은 UI 문구를 제외하고 가장 긴 통역 문장 추출
     private fun extractLongestText(node: AccessibilityNodeInfo?): String {
         if (node == null) return ""
         val currentText = node.text?.toString()?.trim() ?: ""
@@ -96,21 +105,15 @@ class InterpreterAccessibilityService : AccessibilityService(), TextToSpeech.OnI
     }
 
     private fun isUiLabel(text: String): Boolean {
-        val ignored = listOf("마이크", "듣기", "통역", "한국어", "중국어", "베트남어", "영어", "대화 모드", "듣기 모드")
-        return text.length <= 4 && ignored.any { text.contains(it) }
+        val ignored = listOf("마이크", "듣기", "통역", "한국어", "중국어", "베트남어", "영어", "대화 모드", "듣기 모드", "중국어(간체)")
+        return text.length <= 7 && ignored.any { text.contains(it) }
     }
 
-    // 언어 판별 (한글 → 한국어, 한자 → 중국어, 베트남어 성조 문자 → 베트남어, 기타 → 영어)
     private fun detectLocale(text: String): Pair<Boolean, Locale> {
-        val hasKorean = text.any { it in '\uAC00'..'\uD7A3' }
-        if (hasKorean) return Pair(true, Locale.KOREAN)
-
-        val hasChinese = text.any { it in '\u4E00'..'\u9FFF' }
-        if (hasChinese) return Pair(false, Locale.SIMPLIFIED_CHINESE)
-
+        if (text.any { it in '\uAC00'..'\uD7A3' }) return Pair(true, Locale.KOREAN)
+        if (text.any { it in '\u4E00'..'\u9FFF' }) return Pair(false, Locale.SIMPLIFIED_CHINESE)
         val vietnameseChars = "ăâđêôơưĂÂĐÊÔƠƯáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"
         if (text.any { it in vietnameseChars }) return Pair(false, Locale("vi", "VN"))
-
         return Pair(false, Locale.ENGLISH)
     }
 
@@ -118,16 +121,23 @@ class InterpreterAccessibilityService : AccessibilityService(), TextToSpeech.OnI
         val (isKorean, locale) = detectLocale(text)
         tts.language = locale
 
+        // 감지 여부를 눈으로 바로 확인하는 짧은 토스트
+        handler.post {
+            val tag = if (isKorean) "[한국어→안경]" else "[외국어→스피커]"
+            Toast.makeText(this, "$tag $text", Toast.LENGTH_SHORT).show()
+        }
+
         val utteranceId = (if (isKorean) "KO_" else "FX_") + System.currentTimeMillis()
         val outputFile = File(cacheDir, "$utteranceId.wav")
 
-        val params = Bundle()
-        tts.synthesizeToFile(text, params, outputFile, utteranceId)
+        val res = tts.synthesizeToFile(text, Bundle(), outputFile, utteranceId)
+        if (res == TextToSpeech.ERROR) {
+            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "FALLBACK")
+        }
     }
 
-    // 한국어는 블루투스 스마트 안경, 외국어는 휴대폰 내장 스피커로 강제 분리 출력
     private fun playOnTargetDevice(audioFile: File, isKorean: Boolean) {
-        val targetDevice = findAudioDevice(isKorean) ?: return
+        val targetDevice = findAudioDevice(isKorean)
 
         try {
             MediaPlayer().apply {
@@ -138,7 +148,9 @@ class InterpreterAccessibilityService : AccessibilityService(), TextToSpeech.OnI
                         .build()
                 )
                 setDataSource(audioFile.absolutePath)
-                setPreferredDevice(targetDevice)
+                if (targetDevice != null) {
+                    setPreferredDevice(targetDevice)
+                }
                 prepare()
                 setOnCompletionListener { mp ->
                     mp.release()
@@ -147,7 +159,8 @@ class InterpreterAccessibilityService : AccessibilityService(), TextToSpeech.OnI
                 start()
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            audioFile.delete()
+            handler.post { tts.speak(lastSpokenText, TextToSpeech.QUEUE_FLUSH, null, "FALLBACK") }
         }
     }
 
