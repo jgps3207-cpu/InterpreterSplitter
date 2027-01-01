@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">통역 스피커 분리기</string>
+    <string name="accessibility_service_desc">갤럭시 통역 앱 실행 시 자동으로 텍스트를 감지해 한국어는 스마트 안경, 외국어는 폰 스피커로 분리 출력합니다.</string>
+</resources>
